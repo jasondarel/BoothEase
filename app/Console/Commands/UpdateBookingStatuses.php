@@ -2,9 +2,8 @@
 
 namespace App\Console\Commands;
 
+use App\Services\BookingStatusService;
 use Illuminate\Console\Command;
-use App\Models\Booking;
-use App\Models\Event;
 
 class UpdateBookingStatuses extends Command
 {
@@ -25,73 +24,14 @@ class UpdateBookingStatuses extends Command
     /**
      * Execute the console command.
      */
-    public function handle()
+    public function handle(BookingStatusService $bookingStatusService)
     {
-        $now = now();
+        $counts = $bookingStatusService->syncStatuses();
 
-        $bookingsToCancel = Booking::where('status', 'confirmed')
-            ->whereNotNull('confirmed_at')
-            ->where('confirmed_at', '<=', $now->copy()->subHours(3))
-            ->whereDoesntHave('payment', function ($query) {
-                $query->where('payment_status', 'completed');
-            })
-            ->get();
-
-        // Cancel unpaid bookings that have been confirmed for more than 3 hours
-        $cancelledCount = 0;
-        foreach ($bookingsToCancel as $booking) {
-            $booking->status = 'cancelled';
-            $booking->save();
-
-            if ($booking->booth) {
-                $booking->booth->status = 'available';
-                $booking->booth->save();
-            }
-
-            // Cancel associated payment if it exists and is not completed
-            if ($booking->payment && $booking->payment->payment_status !== 'completed') {
-                $booking->payment->payment_status = 'cancelled';
-                $booking->payment->save();
-            }
-
-            $cancelledCount++;
-        }
-
-        // Auto-reject pending bookings when event starts and make booth available
-        $bookingsToReject = Booking::where('status', 'pending')
-            ->whereHas('booth.event', function ($query) use ($now) {
-                $query->where('start_time', '<=', $now);
-            })
-            ->get();
-
-        $rejectedCount = 0;
-        foreach ($bookingsToReject as $booking) {
-            $booking->status = 'rejected';
-            $booking->rejection_reason = 'Your booking request was not accepted by the organizer before the event started.';
-            $booking->save();
-
-            if ($booking->booth) {
-                $booking->booth->status = 'available';
-                $booking->booth->save();
-            }
-
-            $rejectedCount++;
-        }
-
-        // Update bookings to 'ongoing' status when event has started (only paid bookings)
-        $ongoingCount = Booking::whereHas('booth.event', function ($query) use ($now) {
-            $query->where('start_time', '<=', $now)
-                ->where('end_time', '>=', $now);
-        })
-            ->where('status', 'paid')
-            ->update(['status' => 'ongoing']);
-
-        // Update bookings to 'completed' status when event has ended (only ongoing bookings)
-        $completedCount = Booking::whereHas('booth.event', function ($query) use ($now) {
-            $query->where('end_time', '<', $now);
-        })
-            ->where('status', 'ongoing')
-            ->update(['status' => 'completed']);
+        $cancelledCount = $counts['cancelled'];
+        $rejectedCount = $counts['rejected'];
+        $ongoingCount = $counts['ongoing'];
+        $completedCount = $counts['completed'];
 
         $total = $ongoingCount + $completedCount + $cancelledCount + $rejectedCount;
 

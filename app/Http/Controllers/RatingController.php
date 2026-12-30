@@ -6,8 +6,10 @@ use App\Models\Rating;
 use App\Models\Booking;
 use App\Http\Requests\StoreRatingRequest;
 use App\Http\Requests\UpdateRatingRequest;
+use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 
 class RatingController extends Controller
 {
@@ -32,32 +34,26 @@ class RatingController extends Controller
             ], 400);
         }
 
-        // Check if user has already rated this booking
-        $existingRating = Rating::where('event_id', $booking->booth->event_id)
-            ->where('rater_id', Auth::id())
-            ->first();
-
-        if ($existingRating) {
-            return response()->json([
-                'success' => false,
-                'message' => 'You have already rated this event.'
-            ], 400);
-        }
-
         // Validate the request
         $validated = $request->validate([
             'rating' => 'required|integer|min:1|max:5',
             'feedback' => 'nullable|string|max:1000',
         ]);
 
-        // Create the rating
-        $rating = Rating::create([
-            'event_id' => $booking->booth->event_id,
-            'rater_id' => Auth::id(),
-            'ratee_id' => $booking->booth->event->user_id, // Event organizer
-            'rating' => $validated['rating'],
-            'feedback' => $validated['feedback'] ?? null,
-        ]);
+        $rating = $this->createUniqueRating(
+            $booking->booth->event_id,
+            Auth::id(),
+            $booking->booth->event->user_id,
+            $validated['rating'],
+            $validated['feedback'] ?? null
+        );
+
+        if (!$rating) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You have already rated this event.'
+            ], 400);
+        }
 
         return response()->json([
             'success' => true,
@@ -113,39 +109,66 @@ class RatingController extends Controller
             ], 400);
         }
 
-        // Check if organizer has already rated this tenant for this event
-        $existingRating = Rating::where('event_id', $event->id)
-            ->where('rater_id', Auth::id())
-            ->where('ratee_id', $booking->user_id)
-            ->first();
-
-        if ($existingRating) {
-            return response()->json([
-                'success' => false,
-                'message' => 'You have already rated this tenant for this event.'
-            ], 400);
-        }
-
         // Validate the request
         $validated = $request->validate([
             'rating' => 'required|integer|min:1|max:5',
             'feedback' => 'nullable|string|max:1000',
         ]);
 
-        // Create the rating
-        $rating = Rating::create([
-            'event_id' => $event->id,
-            'rater_id' => Auth::id(), // Event organizer
-            'ratee_id' => $booking->user_id, // Tenant
-            'rating' => $validated['rating'],
-            'feedback' => $validated['feedback'] ?? null,
-        ]);
+        $rating = $this->createUniqueRating(
+            $event->id,
+            Auth::id(),
+            $booking->user_id,
+            $validated['rating'],
+            $validated['feedback'] ?? null
+        );
+
+        if (!$rating) {
+            return response()->json([
+                'success' => false,
+                'message' => 'You have already rated this tenant for this event.'
+            ], 400);
+        }
 
         return response()->json([
             'success' => true,
             'message' => 'Thank you for your rating!',
             'rating' => $rating
         ]);
+    }
+
+    /**
+     * Create a rating once per (event_id, rater_id, ratee_id) safely under concurrent requests.
+     */
+    private function createUniqueRating(int $eventId, int $raterId, int $rateeId, int $ratingValue, ?string $feedback): ?Rating
+    {
+        try {
+            return DB::transaction(function () use ($eventId, $raterId, $rateeId, $ratingValue, $feedback): ?Rating {
+                $existing = Rating::where('event_id', $eventId)
+                    ->where('rater_id', $raterId)
+                    ->where('ratee_id', $rateeId)
+                    ->lockForUpdate()
+                    ->first();
+
+                if ($existing) {
+                    return null;
+                }
+
+                return Rating::create([
+                    'event_id' => $eventId,
+                    'rater_id' => $raterId,
+                    'ratee_id' => $rateeId,
+                    'rating' => $ratingValue,
+                    'feedback' => $feedback,
+                ]);
+            }, 3);
+        } catch (QueryException $e) {
+            // Unique constraint (ratings_event_rater_ratee_unique) handles simultaneous inserts
+            if (Rating::where('event_id', $eventId)->where('rater_id', $raterId)->where('ratee_id', $rateeId)->exists()) {
+                return null;
+            }
+            throw $e;
+        }
     }
 
     /**

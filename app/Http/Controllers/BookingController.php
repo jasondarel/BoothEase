@@ -3,13 +3,21 @@
 namespace App\Http\Controllers;
 
 use App\Models\Booking;
+use App\Models\Booth;
+use App\Models\Category;
+use App\Models\Event;
+use App\Models\Role;
+use App\Models\User;
+use App\Services\BookingStatusService;
 use App\Http\Requests\StoreBookingRequest;
 use App\Http\Requests\UpdateBookingRequest;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Illuminate\Http\Request;
 use Barryvdh\DomPDF\Facade\Pdf as PDF;
@@ -131,82 +139,137 @@ class BookingController extends Controller
      */
     public function store(StoreBookingRequest $request)
     {
+        $storedFilePaths = [];
+
         try {
             // Get validated data
             $validated = $request->validated();
 
-            // Get the booth
-            $booth = \App\Models\Booth::with('event')->findOrFail($validated['booth_id']);
+            $booking = DB::transaction(function () use ($request, $validated, &$storedFilePaths) {
+                // Atomically claim the booth as the first statement in the transaction:
+                // acquires an exclusive row lock in MariaDB and an immediate write lock in SQLite
+                $claimed = Booth::where('id', $validated['booth_id'])
+                    ->where('status', 'available')
+                    ->update(['status' => 'pending']);
 
-            // Check if booth is still available
-            if ($booth->status !== 'available') {
+                if ($claimed !== 1) {
+                    throw new \DomainException('Booth is no longer available.');
+                }
+
+                $booth = Booth::with('event')
+                    ->where('id', $validated['booth_id'])
+                    ->lockForUpdate()
+                    ->firstOrFail();
+
+                $hasActiveBooking = Booking::where('booth_id', $booth->id)
+                    ->whereIn('status', [
+                        Booking::STATUS_PENDING,
+                        Booking::STATUS_CONFIRMED,
+                        Booking::STATUS_PAID,
+                        Booking::STATUS_ONGOING,
+                    ])
+                    ->exists();
+
+                if ($hasActiveBooking) {
+                    throw new \DomainException('Booth already has an active booking.');
+                }
+
+                // Get or create user based on email
+                $user = $this->findOrCreateBookingUser($validated);
+
+                // Create booking
+                $booking = Booking::create([
+                    'user_id' => $user->id,
+                    'booth_id' => $booth->id,
+                    'status' => Booking::STATUS_PENDING,
+                    'booking_date' => now(),
+                    'total_price' => $booth->price,
+                    'notes' => $validated['notes'] ?? null,
+                ]);
+
+                // Handle product pictures upload (multiple files)
+                if ($request->hasFile('product_pictures')) {
+                    $filePaths = [];
+                    foreach ($request->file('product_pictures') as $index => $file) {
+                        $fileName = 'product_picture_' . $booking->id . '_' . time() . '_' . $index . '.' . $file->getClientOriginalExtension();
+                        $filePath = $file->storeAs('product_pictures', $fileName, 'public');
+                        $filePaths[] = $filePath;
+                        $storedFilePaths[] = $filePath;
+                    }
+                    $booking->update(['product_picture' => json_encode($filePaths)]);
+                }
+
+                return $booking;
+            }, 3);
+
+            if (!$booking) {
                 return redirect()->back()
                     ->with('error', 'Sorry, this booth is no longer available.')
                     ->withInput();
             }
 
-            // Get or create user based on email
-            $fullName = $validated['full_name'];
-            $user = \App\Models\User::where('email', $validated['email'])->first();
-
-            if (!$user) {
-                // Get default role (user role) - usually role_id = 2 for regular users
-                $defaultRole = \App\Models\Role::where('name', 'user')->first();
-                if (!$defaultRole) {
-                    $defaultRole = \App\Models\Role::first(); // Fallback to first role if 'user' role doesn't exist
-                }
-
-                // Get a default category (first one available)
-                $defaultCategory = \App\Models\Category::first();
-
-                $user = \App\Models\User::create([
-                    'role_id' => $defaultRole->id,
-                    'category_id' => $defaultCategory ? $defaultCategory->id : null,
-                    'name' => $validated['business_name'],
-                    'display_name' => $fullName,
-                    'email' => $validated['email'],
-                    'phone_number' => '+62' . $validated['phone'],
-                    'password' => Hash::make(Str::random(16)), // Generate random password
-                ]);
+            // Send email notification to event organizer after transaction commits
+            try {
+                $booking->load(['booth.event.user', 'user']);
+                $eventOrganizer = $booking->booth->event->user;
+                Mail::to($eventOrganizer->email)->send(new BookingRequestCreatedMail($booking));
+            } catch (\Exception $e) {
+                Log::error('Failed to send booking request email: ' . $e->getMessage());
             }
-
-            // Create booking
-            $booking = Booking::create([
-                'user_id' => $user->id,
-                'booth_id' => $booth->id,
-                'status' => 'pending',
-                'booking_date' => now(),
-                'total_price' => $booth->price,
-                'notes' => $validated['notes'] ?? null,
-            ]);
-
-            // Handle product pictures upload (multiple files)
-            if ($request->hasFile('product_pictures')) {
-                $filePaths = [];
-                foreach ($request->file('product_pictures') as $index => $file) {
-                    $fileName = 'product_picture_' . $booking->id . '_' . time() . '_' . $index . '.' . $file->getClientOriginalExtension();
-                    $filePath = $file->storeAs('product_pictures', $fileName, 'public');
-                    $filePaths[] = $filePath;
-                }
-                $booking->update(['product_picture' => json_encode($filePaths)]);
-            }
-
-            // Update booth status to pending (will become 'booked' after payment)
-            $booth->update(['status' => 'pending']);
-
-            // Send email notification to event organizer
-            $booking->load(['booth.event.user', 'user']);
-            $eventOrganizer = $booking->booth->event->user;
-            Mail::to($eventOrganizer->email)->send(new BookingRequestCreatedMail($booking));
 
             return redirect()->route('my-bookings')
                 ->with('success', 'Booking request submitted successfully! Your booking is pending confirmation.');
+        } catch (\DomainException $e) {
+            foreach ($storedFilePaths as $filePath) {
+                Storage::disk('public')->delete($filePath);
+            }
+
+            return redirect()->back()
+                ->with('error', 'Sorry, this booth is no longer available.')
+                ->withInput();
         } catch (\Exception $e) {
+            foreach ($storedFilePaths as $filePath) {
+                Storage::disk('public')->delete($filePath);
+            }
+
             Log::error('Booking creation failed: ' . $e->getMessage());
 
             return redirect()->back()
                 ->with('error', 'An error occurred while processing your booking. Please try again.')
                 ->withInput();
+        }
+    }
+
+    /**
+     * Resolve an existing user by email or create one safely under concurrent requests.
+     */
+    private function findOrCreateBookingUser(array $validated): User
+    {
+        $user = User::where('email', $validated['email'])->lockForUpdate()->first();
+        if ($user) {
+            return $user;
+        }
+
+        // Get default role (user role) - usually role_id = 2 for regular users
+        $defaultRole = Role::where('name', 'user')->first() ?? Role::first();
+        $defaultCategory = Category::first();
+
+        try {
+            return User::create([
+                'role_id' => $defaultRole->id,
+                'category_id' => $defaultCategory ? $defaultCategory->id : null,
+                'name' => $validated['business_name'],
+                'display_name' => $validated['full_name'],
+                'email' => $validated['email'],
+                'phone_number' => '+62' . $validated['phone'],
+                'password' => Hash::make(Str::random(16)), // Generate random password
+            ]);
+        } catch (QueryException $e) {
+            $existingUser = User::where('email', $validated['email'])->first();
+            if ($existingUser) {
+                return $existingUser;
+            }
+            throw $e;
         }
     }
 
@@ -372,65 +435,93 @@ class BookingController extends Controller
 
     private function changeBookingRequestStatus(Request $request, $eventId, $bookingId, string $targetStatus)
     {
-        [$event, $booking] = $this->resolveAuthorizedBooking($request, $eventId, $bookingId);
+        $event = Event::findOrFail($eventId);
 
-        if ($booking->status === $targetStatus) {
+        if ($event->user_id !== $request->user()->id) {
+            abort(403, 'Unauthorized access to this event\'s booking requests.');
+        }
+
+        $outcome = DB::transaction(function () use ($eventId, $bookingId, $targetStatus, $request): array {
+            $boothId = Booking::where('id', $bookingId)->value('booth_id');
+            if ($boothId) {
+                Booth::where('id', $boothId)->lockForUpdate()->first();
+            }
+
+            $booking = Booking::with('booth')
+                ->where('id', $bookingId)
+                ->whereHas('booth', function ($query) use ($eventId) {
+                    $query->where('event_id', $eventId);
+                })
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            if ($booking->status === $targetStatus) {
+                return ['result' => 'already', 'booking' => $booking];
+            }
+
+            if ($booking->status !== Booking::STATUS_PENDING) {
+                return ['result' => 'not_pending', 'booking' => $booking];
+            }
+
+            $updateData = ['status' => $targetStatus];
+
+            // Set confirmed_at timestamp when confirming a booking
+            if ($targetStatus === Booking::STATUS_CONFIRMED) {
+                $updateData['confirmed_at'] = now();
+            }
+
+            // Set rejection_reason and rejected_at when rejecting
+            if ($targetStatus === Booking::STATUS_REJECTED) {
+                $updateData['rejection_reason'] = $request->input('rejection_reason');
+                $updateData['rejected_at'] = now();
+            }
+
+            $updated = Booking::where('id', $booking->id)
+                ->where('status', Booking::STATUS_PENDING)
+                ->update($updateData);
+
+            if ($updated !== 1) {
+                return ['result' => 'not_pending', 'booking' => $booking];
+            }
+
+            if ($targetStatus === Booking::STATUS_REJECTED) {
+                $booking->booth?->update(['status' => 'available']);
+            } elseif ($targetStatus === Booking::STATUS_CONFIRMED) {
+                // Keep booth as 'pending' until payment is completed
+                $booking->booth?->update(['status' => 'pending']);
+            }
+
+            $booking->refresh();
+
+            return ['result' => 'updated', 'booking' => $booking];
+        }, 3);
+
+        if ($outcome['result'] === 'already') {
             return redirect()
                 ->route('booking-request-details', ['event' => $eventId, 'booking' => $bookingId])
                 ->with('info', "Booking request is already {$targetStatus}.");
         }
 
-        if ($booking->status !== 'pending') {
+        if ($outcome['result'] === 'not_pending') {
             return redirect()
                 ->route('booking-request-details', ['event' => $eventId, 'booking' => $bookingId])
                 ->with('error', 'Only pending booking requests can be updated.');
         }
 
-        DB::transaction(function () use ($booking, $targetStatus, $request) {
-            $updateData = ['status' => $targetStatus];
+        $booking = $outcome['booking'];
 
-            // Set confirmed_at timestamp when confirming a booking
-            if ($targetStatus === 'confirmed') {
-                $updateData['confirmed_at'] = now();
-            }
+        // Send email notification to tenant after transaction commits
+        try {
+            $booking->load(['user', 'booth.event.user']);
+            $mailable = $targetStatus === Booking::STATUS_REJECTED
+                ? new BookingRejectedMail($booking)
+                : new BookingConfirmedMail($booking);
+            Mail::to($booking->user->email)->send($mailable);
+        } catch (\Exception $e) {
+            Log::error("Failed to send booking {$targetStatus} email: " . $e->getMessage());
+        }
 
-            // Set rejection_reason and rejected_at when rejecting
-            if ($targetStatus === 'rejected') {
-                $updateData['rejection_reason'] = $request->input('rejection_reason');
-                $updateData['rejected_at'] = now();
-            }
-
-            $booking->update($updateData);
-
-            if ($targetStatus === 'rejected') {
-                $booking->booth?->update(['status' => 'available']);
-
-                // Send email notification to tenant
-                try {
-                    // Load relationships needed for the email
-                    $booking->load(['user', 'booth.event.user']);
-                    Mail::to($booking->user->email)->send(new BookingRejectedMail($booking));
-                } catch (\Exception $e) {
-                    Log::error('Failed to send booking rejection email: ' . $e->getMessage());
-                    // Don't fail the transaction, just log the error
-                }
-            } elseif ($targetStatus === 'confirmed') {
-                // Keep booth as 'pending' until payment is completed
-                $booking->booth?->update(['status' => 'pending']);
-
-                // Send email notification to tenant
-                try {
-                    // Load relationships needed for the email
-                    $booking->load(['user', 'booth.event.user']);
-                    Mail::to($booking->user->email)->send(new BookingConfirmedMail($booking));
-                } catch (\Exception $e) {
-                    Log::error('Failed to send booking confirmation email: ' . $e->getMessage());
-                    // Don't fail the transaction, just log the error
-                }
-            }
-        });
-
-        $message = $targetStatus === 'confirmed'
+        $message = $targetStatus === Booking::STATUS_CONFIRMED
             ? 'Booking request confirmed successfully.'
             : 'Booking request rejected successfully.';
 
@@ -439,70 +530,12 @@ class BookingController extends Controller
             ->with('success', $message);
     }
 
-    private function resolveAuthorizedBooking(Request $request, $eventId, $bookingId): array
-    {
-        $event = \App\Models\Event::findOrFail($eventId);
-
-        if ($event->user_id !== $request->user()->id) {
-            abort(403, 'Unauthorized access to this event\'s booking requests.');
-        }
-
-        $booking = Booking::with('booth')
-            ->where('id', $bookingId)
-            ->whereHas('booth', function ($query) use ($eventId) {
-                $query->where('event_id', $eventId);
-            })
-            ->firstOrFail();
-
-        return [$event, $booking];
-    }
-
     /**
      * Update booking statuses based on associated event date and time
      */
     private function updateBookingStatuses(): void
     {
-        $now = now();
-
-        // Cancel unpaid bookings that have been confirmed for more than 3 hours
-        $bookingsToCancel = Booking::with(['booth', 'payment'])
-            ->where('status', 'confirmed')
-            ->whereNotNull('confirmed_at')
-            ->where('confirmed_at', '<=', $now->copy()->subHours(3))
-            ->whereDoesntHave('payment', function ($query) {
-                $query->where('payment_status', 'completed');
-            })
-            ->get();
-
-        foreach ($bookingsToCancel as $booking) {
-            $booking->status = 'cancelled';
-            $booking->save();
-
-            if ($booking->booth) {
-                $booking->booth->status = 'available';
-                $booking->booth->save();
-            }
-
-            if ($booking->payment && $booking->payment->payment_status !== 'completed') {
-                $booking->payment->payment_status = 'cancelled';
-                $booking->payment->save();
-            }
-        }
-
-        // Update bookings to 'ongoing' status when event has started
-        Booking::whereHas('booth.event', function ($query) use ($now) {
-            $query->where('start_time', '<=', $now)
-                ->where('end_time', '>=', $now);
-        })
-            ->whereIn('status', ['pending', 'confirmed', 'paid'])
-            ->update(['status' => 'ongoing']);
-
-        // Update bookings to 'completed' status when event has ended
-        Booking::whereHas('booth.event', function ($query) use ($now) {
-            $query->where('end_time', '<', $now);
-        })
-            ->whereIn('status', ['pending', 'confirmed', 'paid', 'ongoing'])
-            ->update(['status' => 'completed']);
+        app(BookingStatusService::class)->syncStatuses();
     }
 
     /**

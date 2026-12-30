@@ -47,6 +47,9 @@ class BoothController extends Controller
         $now = now();
 
         DB::transaction(static function () use ($eventId, $floorNumber, $floorName, $replaceExisting, $boothObjects, $now, $layoutData, $boothCount): void {
+            // Lock parent event row to serialize concurrent layout/floor edits
+            Event::where('id', $eventId)->lockForUpdate()->firstOrFail();
+
             if ($replaceExisting) {
                 // Only delete booths for this specific floor
                 Booth::where('event_id', $eventId)
@@ -104,7 +107,7 @@ class BoothController extends Controller
 
             // Update event status to finalized when booths are added
             Event::where('id', $eventId)->update(['status' => Event::STATUS_FINALIZED]);
-        });
+        }, 3);
 
         return response()->json([
             'message' => 'Booths and layout saved successfully for ' . $floorName . '. Event status updated to finalized.',
@@ -209,23 +212,34 @@ class BoothController extends Controller
             return response()->json(['message' => 'Unauthorized'], 403);
         }
 
-        $layout = EventLayout::where('event_id', $eventId)
-            ->where('floor_number', $floorNumber)
-            ->first();
+        $deleted = DB::transaction(static function () use ($eventId, $floorNumber): bool {
+            Event::where('id', $eventId)->lockForUpdate()->firstOrFail();
 
-        if (!$layout) {
+            $layout = EventLayout::where('event_id', $eventId)
+                ->where('floor_number', $floorNumber)
+                ->lockForUpdate()
+                ->first();
+
+            if (!$layout) {
+                return false;
+            }
+
+            // Delete associated booths
+            Booth::where('event_id', $eventId)
+                ->where('floor_number', $floorNumber)
+                ->delete();
+
+            // Delete the layout
+            $layout->delete();
+
+            return true;
+        }, 3);
+
+        if (!$deleted) {
             return response()->json([
                 'message' => 'Floor not found.',
             ], 404);
         }
-
-        // Delete associated booths
-        Booth::where('event_id', $eventId)
-            ->where('floor_number', $floorNumber)
-            ->delete();
-
-        // Delete the layout
-        $layout->delete();
 
         return response()->json([
             'message' => 'Floor deleted successfully.',

@@ -9,7 +9,7 @@ Artisan::command('inspire', function () {
 })->purpose('Display an inspiring quote');
 
 // Schedule event status updates to run every minute for real-time accuracy
-Schedule::command('events:update-statuses')->everyMinute();
+Schedule::command('events:update-statuses')->everyMinute()->withoutOverlapping();
 
 // Schedule booking status updates to run every minute for real-time accuracy
-Schedule::command('bookings:update-statuses')->everyMinute();
+Schedule::command('bookings:update-statuses')->everyMinute()->withoutOverlapping();
