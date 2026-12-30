@@ -2,14 +2,19 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Booth;
 use App\Models\Payment;
 use App\Models\Booking;
 use App\Http\Requests\StorePaymentRequest;
 use App\Http\Requests\UpdatePaymentRequest;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Str;
 
 class PaymentController extends Controller
 {
@@ -85,72 +90,159 @@ class PaymentController extends Controller
                 ], 400);
             }
 
-            // Create or update payment record
-            $payment = Payment::updateOrCreate(
-                ['booking_id' => $booking->id],
-                [
-                    'payment_method' => 'midtrans',
-                    'payment_status' => 'pending',
-                    'amount' => $amount,
-                ]
-            );
+            $clientKey = config('services.midtrans.client_key');
 
-            // Prepare transaction details for Midtrans
-            $orderId = 'BOOKING-' . $booking->id . '-' . time();
+            return Cache::lock("payment-initiate:{$booking->id}", 15)->block(5, function () use ($booking, $amount, $serverKey, $snapUrl, $clientKey) {
+                $prep = DB::transaction(function () use ($booking, $amount): array {
+                    $boothId = Booking::where('id', $booking->id)->value('booth_id');
+                    if ($boothId) {
+                        Booth::where('id', $boothId)->lockForUpdate()->first();
+                    }
 
-            // Truncate item name to 50 characters (Midtrans limit)
-            $itemName = 'Booth ' . $booking->booth->name . ' - ' . $booking->booth->event->title;
-            if (strlen($itemName) > 50) {
-                $itemName = substr($itemName, 0, 47) . '...';
-            }
+                    $lockedBooking = Booking::with(['user', 'booth.event'])
+                        ->where('id', $booking->id)
+                        ->lockForUpdate()
+                        ->firstOrFail();
 
-            $transactionDetails = [
-                'transaction_details' => [
-                    'order_id' => $orderId,
-                    'gross_amount' => $amount,
-                ],
-                'customer_details' => [
-                    'first_name' => $booking->user->name,
-                    'email' => $booking->user->email,
-                    'phone' => $booking->user->phone_number ?? '',
-                ],
-                'item_details' => [
-                    [
-                        'id' => 'booth-' . $booking->booth->id,
-                        'price' => $amount,
-                        'quantity' => 1,
-                        'name' => $itemName,
-                    ],
-                ],
-            ];
+                    if ($lockedBooking->status !== Booking::STATUS_CONFIRMED) {
+                        return [
+                            'error' => 'Only confirmed bookings can proceed to payment.',
+                            'status' => 409,
+                        ];
+                    }
 
-            // Call Midtrans Snap API
-            $response = Http::withBasicAuth($serverKey, '')
-                ->post($snapUrl, $transactionDetails);
+                    $existingPayment = Payment::where('booking_id', $lockedBooking->id)
+                        ->lockForUpdate()
+                        ->first();
 
-            if ($response->successful()) {
-                $snapToken = $response->json('token');
+                    if ($existingPayment && $existingPayment->payment_status === 'completed') {
+                        return [
+                            'error' => 'Payment has already been completed.',
+                            'status' => 409,
+                        ];
+                    }
 
-                // Save snap token to payment
-                $payment->update([
-                    'snap_token' => $snapToken,
-                    'transaction_id' => $orderId,
-                ]);
+                    // Reuse an active pending Snap token so concurrent initiate clicks don't orphan an in-flight order_id
+                    if (
+                        $existingPayment
+                        && $existingPayment->payment_status === 'pending'
+                        && $existingPayment->snap_token
+                        && $existingPayment->amount === $amount
+                        && $existingPayment->updated_at
+                        && $existingPayment->updated_at->gt(now()->subHours(23))
+                    ) {
+                        return ['reuse_token' => $existingPayment->snap_token];
+                    }
 
-                return response()->json([
-                    'success' => true,
-                    'snap_token' => $snapToken,
-                    'client_key' => config('services.midtrans.client_key'),
-                ]);
-            } else {
+                    $orderId = 'BOOKING-' . $lockedBooking->id . '-' . now()->format('YmdHis') . '-' . Str::upper(Str::random(6));
+
+                    $payment = Payment::updateOrCreate(
+                        ['booking_id' => $lockedBooking->id],
+                        [
+                            'payment_method' => 'midtrans',
+                            'payment_status' => 'pending',
+                            'amount' => $amount,
+                            'transaction_id' => $orderId,
+                            'snap_token' => null,
+                        ]
+                    );
+
+                    // Truncate item name to 50 characters (Midtrans limit)
+                    $itemName = 'Booth ' . $lockedBooking->booth->name . ' - ' . $lockedBooking->booth->event->title;
+                    if (strlen($itemName) > 50) {
+                        $itemName = substr($itemName, 0, 47) . '...';
+                    }
+
+                    return [
+                        'payment_id' => $payment->id,
+                        'order_id' => $orderId,
+                        'transaction_details' => [
+                            'transaction_details' => [
+                                'order_id' => $orderId,
+                                'gross_amount' => $amount,
+                            ],
+                            'customer_details' => [
+                                'first_name' => $lockedBooking->user->name,
+                                'email' => $lockedBooking->user->email,
+                                'phone' => $lockedBooking->user->phone_number ?? '',
+                            ],
+                            'item_details' => [
+                                [
+                                    'id' => 'booth-' . $lockedBooking->booth->id,
+                                    'price' => $amount,
+                                    'quantity' => 1,
+                                    'name' => $itemName,
+                                ],
+                            ],
+                        ],
+                    ];
+                }, 3);
+
+                if (isset($prep['error'])) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => $prep['error'],
+                    ], $prep['status']);
+                }
+
+                if (isset($prep['reuse_token'])) {
+                    return response()->json([
+                        'success' => true,
+                        'snap_token' => $prep['reuse_token'],
+                        'client_key' => $clientKey,
+                    ]);
+                }
+
+                // Call Midtrans Snap API outside DB transaction so no row locks are held over network I/O
+                $response = Http::withBasicAuth($serverKey, '')
+                    ->post($snapUrl, $prep['transaction_details']);
+
+                if ($response->successful()) {
+                    $snapToken = $response->json('token');
+
+                    $saved = DB::transaction(function () use ($booking, $prep, $snapToken): bool {
+                        $lockedBooking = Booking::where('id', $booking->id)->lockForUpdate()->first();
+                        $lockedPayment = Payment::where('id', $prep['payment_id'])->lockForUpdate()->first();
+
+                        if (!$lockedBooking || $lockedBooking->status !== Booking::STATUS_CONFIRMED || !$lockedPayment) {
+                            return false;
+                        }
+
+                        if ($lockedPayment->transaction_id !== $prep['order_id']) {
+                            return false;
+                        }
+
+                        $lockedPayment->update(['snap_token' => $snapToken]);
+                        return true;
+                    }, 3);
+
+                    if (!$saved) {
+                        return response()->json([
+                            'success' => false,
+                            'message' => 'Booking is no longer eligible for payment.',
+                        ], 409);
+                    }
+
+                    return response()->json([
+                        'success' => true,
+                        'snap_token' => $snapToken,
+                        'client_key' => $clientKey,
+                    ]);
+                }
+
                 $errorMessage = $response->body();
                 Log::error('Midtrans Snap API Error: ' . $errorMessage);
-                Log::error('Transaction details sent: ' . json_encode($transactionDetails));
+                Log::error('Transaction details sent: ' . json_encode($prep['transaction_details']));
                 return response()->json([
                     'success' => false,
                     'message' => 'Failed to initialize payment gateway. Please try again or contact support.'
                 ], 500);
-            }
+            });
+        } catch (LockTimeoutException $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Payment initialization is already in progress. Please try again.'
+            ], 429);
         } catch (\Exception $e) {
             Log::error('Payment initialization error: ' . $e->getMessage());
             return response()->json([
@@ -181,44 +273,7 @@ class PaymentController extends Controller
                 return response()->json(['message' => 'Payment not found'], 404);
             }
 
-            // Update payment status based on Midtrans transaction status
-            $transactionStatus = $request->transaction_status;
-            $fraudStatus = $request->fraud_status ?? 'accept';
-
-            // Capture payment type and channel from Midtrans
-            $payment->payment_type = $request->payment_type;
-
-            // For bank transfers, capture the specific bank
-            if ($request->payment_type === 'bank_transfer' && isset($request->va_numbers[0]['bank'])) {
-                $payment->payment_channel = $request->va_numbers[0]['bank'];
-            } elseif ($request->payment_type === 'echannel') {
-                $payment->payment_channel = 'mandiri';
-            } elseif ($request->payment_type === 'permata') {
-                $payment->payment_channel = 'permata';
-            }
-
-            if ($transactionStatus == 'capture') {
-                if ($fraudStatus == 'accept') {
-                    $payment->payment_status = 'completed';
-                    $payment->payment_date = now();
-                }
-            } else if ($transactionStatus == 'settlement') {
-                $payment->payment_status = 'completed';
-                $payment->payment_date = now();
-            } else if ($transactionStatus == 'pending') {
-                $payment->payment_status = 'pending';
-            } else if (in_array($transactionStatus, ['deny', 'expire', 'cancel'])) {
-                $payment->payment_status = 'failed';
-            }
-
-            $payment->save();
-
-            // Update booking status if payment is completed
-            if ($payment->payment_status === 'completed') {
-                $payment->booking->update(['status' => 'paid']);
-                // Update booth status to 'booked' after successful payment
-                $payment->booking->booth?->update(['status' => 'booked']);
-            }
+            $this->applyMidtransPayload($payment->id, $request->all());
 
             return response()->json(['message' => 'Callback processed']);
         } catch (\Exception $e) {
@@ -250,55 +305,13 @@ class PaymentController extends Controller
                 return response()->json(['message' => 'Payment not found'], 404);
             }
 
-            // Update payment status based on Midtrans transaction status
-            $transactionStatus = $request->transaction_status;
-            $fraudStatus = $request->fraud_status ?? 'accept';
-
             Log::info('Midtrans notification received', [
                 'order_id' => $request->order_id,
-                'transaction_status' => $transactionStatus,
+                'transaction_status' => $request->transaction_status,
                 'payment_type' => $request->payment_type
             ]);
 
-            // Capture payment type and channel from Midtrans
-            $payment->payment_type = $request->payment_type;
-
-            // For bank transfers, capture the specific bank
-            if ($request->payment_type === 'bank_transfer' && isset($request->va_numbers[0]['bank'])) {
-                $payment->payment_channel = $request->va_numbers[0]['bank'];
-            } elseif ($request->payment_type === 'echannel') {
-                $payment->payment_channel = 'mandiri';
-            } elseif ($request->payment_type === 'permata') {
-                $payment->payment_channel = 'permata';
-            }
-
-            if ($transactionStatus == 'capture') {
-                if ($fraudStatus == 'accept') {
-                    $payment->payment_status = 'completed';
-                    $payment->payment_date = now();
-                }
-            } else if ($transactionStatus == 'settlement') {
-                $payment->payment_status = 'completed';
-                $payment->payment_date = now();
-            } else if ($transactionStatus == 'pending') {
-                $payment->payment_status = 'pending';
-            } else if (in_array($transactionStatus, ['deny', 'expire', 'cancel'])) {
-                $payment->payment_status = 'failed';
-            }
-
-            $payment->save();
-
-            // Update booking status if payment is completed
-            if ($payment->payment_status === 'completed') {
-                $payment->booking->update(['status' => 'paid']);
-                // Update booth status to 'booked' after successful payment
-                $payment->booking->booth?->update(['status' => 'booked']);
-
-                Log::info('Payment completed and booking updated', [
-                    'booking_id' => $payment->booking_id,
-                    'payment_id' => $payment->id
-                ]);
-            }
+            $this->applyMidtransPayload($payment->id, $request->all());
 
             return response()->json(['status' => 'success']);
         } catch (\Exception $e) {
@@ -364,50 +377,110 @@ class PaymentController extends Controller
 
             if ($response->successful()) {
                 $result = $response->json();
-                $transactionStatus = $result['transaction_status'] ?? 'pending';
-                $fraudStatus = $result['fraud_status'] ?? 'accept';
-
-                // Capture payment type and channel
-                if (isset($result['payment_type'])) {
-                    $payment->payment_type = $result['payment_type'];
-                }
-
-                // For bank transfers, capture the specific bank
-                if (isset($result['payment_type']) && $result['payment_type'] === 'bank_transfer' && isset($result['va_numbers'][0]['bank'])) {
-                    $payment->payment_channel = $result['va_numbers'][0]['bank'];
-                } elseif (isset($result['payment_type']) && $result['payment_type'] === 'echannel') {
-                    $payment->payment_channel = 'mandiri';
-                } elseif (isset($result['permata_va_number'])) {
-                    $payment->payment_channel = 'permata';
-                }
-
-                // Update payment status based on Midtrans response
-                if ($transactionStatus == 'capture') {
-                    if ($fraudStatus == 'accept') {
-                        $payment->payment_status = 'completed';
-                        $payment->payment_date = now();
-                        $payment->save();
-
-                        // Update booking status and booth status
-                        $payment->booking->update(['status' => 'paid']);
-                        $payment->booking->booth?->update(['status' => 'booked']);
-                    }
-                } else if ($transactionStatus == 'settlement') {
-                    $payment->payment_status = 'completed';
-                    $payment->payment_date = now();
-                    $payment->save();
-
-                    // Update booking status and booth status
-                    $payment->booking->update(['status' => 'paid']);
-                    $payment->booking->booth?->update(['status' => 'booked']);
-                } else if (in_array($transactionStatus, ['deny', 'expire', 'cancel'])) {
-                    $payment->payment_status = 'failed';
-                    $payment->save();
+                if (is_array($result)) {
+                    $this->applyMidtransPayload($payment->id, $result);
                 }
             }
         } catch (\Exception $e) {
             Log::error('Payment verification error: ' . $e->getMessage());
         }
+    }
+
+    /**
+     * Atomically and idempotently apply a Midtrans status payload to a payment, booking, and booth.
+     */
+    private function applyMidtransPayload(int $paymentId, array $payload): void
+    {
+        DB::transaction(function () use ($paymentId, $payload): void {
+            $bookingId = Payment::where('id', $paymentId)->value('booking_id');
+            $boothId = $bookingId ? Booking::where('id', $bookingId)->value('booth_id') : null;
+
+            // Acquire locks in global parent-to-child order: Booth -> Booking -> Payment
+            $lockedBooth = $boothId ? Booth::where('id', $boothId)->lockForUpdate()->first() : null;
+            $lockedBooking = $bookingId ? Booking::where('id', $bookingId)->lockForUpdate()->first() : null;
+            $lockedPayment = Payment::where('id', $paymentId)->lockForUpdate()->first();
+
+            if (!$lockedPayment) {
+                return;
+            }
+
+            // Idempotency guard: never overwrite or revert an already-completed payment
+            if ($lockedPayment->payment_status === 'completed') {
+                return;
+            }
+
+            $transactionStatus = $payload['transaction_status'] ?? 'pending';
+            $fraudStatus = $payload['fraud_status'] ?? 'accept';
+
+            if (isset($payload['payment_type'])) {
+                $lockedPayment->payment_type = $payload['payment_type'];
+            }
+
+            $channel = $this->resolvePaymentChannel($payload);
+            if ($channel !== null) {
+                $lockedPayment->payment_channel = $channel;
+            }
+
+            $isCompleted = ($transactionStatus === 'capture' && $fraudStatus === 'accept')
+                || $transactionStatus === 'settlement';
+
+            if ($isCompleted) {
+                $lockedPayment->payment_status = 'completed';
+                $lockedPayment->payment_date = now();
+                $lockedPayment->save();
+
+                if ($lockedBooking) {
+                    if (in_array($lockedBooking->status, [Booking::STATUS_CONFIRMED, Booking::STATUS_PENDING, Booking::STATUS_PAID], true)) {
+                        $lockedBooking->update(['status' => Booking::STATUS_PAID]);
+                        if ($lockedBooth && $lockedBooth->status !== 'booked') {
+                            $lockedBooth->update(['status' => 'booked']);
+                        }
+                    } else {
+                        Log::warning('Payment completed after booking left payable state', [
+                            'booking_id' => $lockedBooking->id,
+                            'booking_status' => $lockedBooking->status,
+                            'payment_id' => $lockedPayment->id,
+                        ]);
+                    }
+                }
+
+                Log::info('Payment completed and booking updated', [
+                    'booking_id' => $lockedPayment->booking_id,
+                    'payment_id' => $lockedPayment->id,
+                ]);
+                return;
+            }
+
+            if ($transactionStatus === 'pending') {
+                $lockedPayment->payment_status = 'pending';
+            } elseif (in_array($transactionStatus, ['deny', 'expire', 'cancel'], true)) {
+                $lockedPayment->payment_status = 'failed';
+            }
+
+            $lockedPayment->save();
+        }, 3);
+    }
+
+    /**
+     * Extract the payment channel (bank / e-channel) from a Midtrans payload.
+     */
+    private function resolvePaymentChannel(array $payload): ?string
+    {
+        $paymentType = $payload['payment_type'] ?? null;
+
+        if ($paymentType === 'bank_transfer' && isset($payload['va_numbers'][0]['bank'])) {
+            return $payload['va_numbers'][0]['bank'];
+        }
+
+        if ($paymentType === 'echannel') {
+            return 'mandiri';
+        }
+
+        if ($paymentType === 'permata' || isset($payload['permata_va_number'])) {
+            return 'permata';
+        }
+
+        return null;
     }
 
     /**

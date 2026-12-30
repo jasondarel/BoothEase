@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Booking;
+use App\Models\Booth;
 use App\Models\RefundRequest;
 use App\Models\Event;
 use App\Http\Requests\StoreRefundRequestRequest;
@@ -10,7 +12,10 @@ use Illuminate\Http\Request;
 use App\Mail\RefundRequestCreatedMail;
 use App\Mail\RefundRequestApprovedMail;
 use App\Mail\RefundRequestRejectedMail;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Storage;
 
 class RefundRequestController extends Controller
 {
@@ -146,18 +151,11 @@ class RefundRequestController extends Controller
      */
     public function store(Request $request, $bookingId)
     {
-        $booking = \App\Models\Booking::with(['booth.event'])
-            ->findOrFail($bookingId);
+        $bookingCheck = Booking::with(['booth.event'])->findOrFail($bookingId);
 
         // Verify booking belongs to authenticated user
-        if ($booking->user_id !== $request->user()->id) {
+        if ($bookingCheck->user_id !== $request->user()->id) {
             abort(403, 'Unauthorized access to this booking.');
-        }
-
-        // Check if refund can be requested
-        if (!RefundRequest::canRequestRefund($booking)) {
-            return redirect()->route('my-booking-details', $booking->id)
-                ->with('error', 'Refund cannot be requested for this booking.');
         }
 
         // Validate the request
@@ -175,30 +173,71 @@ class RefundRequestController extends Controller
             $documentPath = $request->file('document')->store('refund-documents', 'public');
         }
 
-        // Calculate refund amount (as integers, no decimals)
-        $processingFeePercentage = 30; // 30%
-        $processingFee = intval(($booking->total_price * $processingFeePercentage) / 100);
-        $refundAmount = $booking->total_price - $processingFee;
+        try {
+            $refundRequest = DB::transaction(function () use ($request, $bookingId, $validated, $documentPath) {
+                $boothId = Booking::where('id', $bookingId)->value('booth_id');
+                if ($boothId) {
+                    Booth::where('id', $boothId)->lockForUpdate()->first();
+                }
 
-        // Create the refund request
-        $refundRequest = RefundRequest::create([
-            'user_id' => $request->user()->id,
-            'booking_id' => $booking->id,
-            'reason' => $validated['reason'],
-            'account_holder_name' => $validated['account_holder_name'],
-            'bank_name' => $validated['bank_name'],
-            'account_number' => $validated['account_number'],
-            'document' => $documentPath,
-            'refund_amount' => $refundAmount,
-            'processing_fee' => $processingFee,
-            'status' => RefundRequest::STATUS_PENDING,
-        ]);
+                $booking = Booking::with(['booth.event.user'])
+                    ->where('id', $bookingId)
+                    ->lockForUpdate()
+                    ->firstOrFail();
 
-        // Send email notification to event organizer
-        $eventOrganizer = $booking->booth->event->user;
-        Mail::to($eventOrganizer->email)->send(new RefundRequestCreatedMail($refundRequest));
+                if ($booking->user_id !== $request->user()->id) {
+                    abort(403, 'Unauthorized access to this booking.');
+                }
 
-        return redirect()->route('my-booking-details', $booking->id)
+                // Check if refund can be requested under lock to prevent duplicate pending requests
+                if (!RefundRequest::canRequestRefund($booking)) {
+                    return null;
+                }
+
+                // Calculate refund amount (as integers, no decimals)
+                $processingFeePercentage = 30; // 30%
+                $processingFee = intval(($booking->total_price * $processingFeePercentage) / 100);
+                $refundAmount = $booking->total_price - $processingFee;
+
+                return RefundRequest::create([
+                    'user_id' => $request->user()->id,
+                    'booking_id' => $booking->id,
+                    'reason' => $validated['reason'],
+                    'account_holder_name' => $validated['account_holder_name'],
+                    'bank_name' => $validated['bank_name'],
+                    'account_number' => $validated['account_number'],
+                    'document' => $documentPath,
+                    'refund_amount' => $refundAmount,
+                    'processing_fee' => $processingFee,
+                    'status' => RefundRequest::STATUS_PENDING,
+                ]);
+            }, 3);
+        } catch (\Throwable $e) {
+            if ($documentPath) {
+                Storage::disk('public')->delete($documentPath);
+            }
+            throw $e;
+        }
+
+        if (!$refundRequest) {
+            if ($documentPath) {
+                Storage::disk('public')->delete($documentPath);
+            }
+
+            return redirect()->route('my-booking-details', $bookingId)
+                ->with('error', 'Refund cannot be requested for this booking.');
+        }
+
+        // Send email notification to event organizer after transaction commits
+        try {
+            $refundRequest->load(['booking.booth.event.user']);
+            $eventOrganizer = $refundRequest->booking->booth->event->user;
+            Mail::to($eventOrganizer->email)->send(new RefundRequestCreatedMail($refundRequest));
+        } catch (\Exception $e) {
+            Log::error('Failed to send refund request email: ' . $e->getMessage());
+        }
+
+        return redirect()->route('my-booking-details', $bookingId)
             ->with('success', 'Refund request submitted successfully! You will receive an email notification regarding the status of your request.');
     }
 
@@ -276,40 +315,7 @@ class RefundRequestController extends Controller
      */
     public function approve(Request $request, Event $event, RefundRequest $refundRequest)
     {
-        // Load relationships
-        $refundRequest->load('booking.booth.event');
-
-        // Verify the refund request belongs to the specified event
-        if ($refundRequest->booking->booth->event->id !== $event->id) {
-            abort(403, 'This refund request does not belong to this event.');
-        }
-
-        // Verify the event belongs to the current user
-        if ($event->user_id !== $request->user()->id) {
-            abort(403, 'Unauthorized access to this event.');
-        }
-
-        // Update refund request status to approved
-        $refundRequest->update([
-            'status' => RefundRequest::STATUS_APPROVED,
-        ]);
-
-        // Update booking status to cancelled
-        $refundRequest->booking->update([
-            'status' => \App\Models\Booking::STATUS_CANCELLED,
-        ]);
-
-        // Change booth status back to available
-        $refundRequest->booking->booth->update([
-            'status' => 'available',
-        ]);
-
-        // Send email notification to tenant
-        $tenant = $refundRequest->user;
-        Mail::to($tenant->email)->send(new RefundRequestApprovedMail($refundRequest));
-
-        return redirect()->route('refund-requests.show', ['event' => $event->id, 'refundRequest' => $refundRequest->id])
-            ->with('success', 'Refund request has been approved successfully! The booking has been cancelled and the booth is now available.');
+        return $this->transitionRefundStatus($request, $event, $refundRequest, RefundRequest::STATUS_APPROVED);
     }
 
     /**
@@ -317,36 +323,99 @@ class RefundRequestController extends Controller
      */
     public function reject(Request $request, Event $event, RefundRequest $refundRequest)
     {
-        // Load relationships
-        $refundRequest->load('booking.booth.event');
-
-        // Verify the refund request belongs to the specified event
-        if ($refundRequest->booking->booth->event->id !== $event->id) {
-            abort(403, 'This refund request does not belong to this event.');
-        }
-
-        // Verify the event belongs to the current user
-        if ($event->user_id !== $request->user()->id) {
-            abort(403, 'Unauthorized access to this event.');
-        }
-
         // Validate the rejection reason
         $validated = $request->validate([
             'rejection_reason' => ['required', 'string', 'min:10', 'max:1000'],
         ]);
 
-        // Update status to rejected with reason
-        $refundRequest->update([
-            'status' => RefundRequest::STATUS_REJECTED,
-            'rejection_reason' => $validated['rejection_reason'],
-            'rejected_at' => now(),
-        ]);
+        return $this->transitionRefundStatus($request, $event, $refundRequest, RefundRequest::STATUS_REJECTED, $validated['rejection_reason']);
+    }
 
-        // Send email notification to tenant
-        $tenant = $refundRequest->user;
-        Mail::to($tenant->email)->send(new RefundRequestRejectedMail($refundRequest));
+    /**
+     * Atomically transition a pending refund request to approved or rejected.
+     */
+    private function transitionRefundStatus(
+        Request $request,
+        Event $event,
+        RefundRequest $refundRequest,
+        string $targetStatus,
+        ?string $rejectionReason = null
+    ) {
+        // Verify the event belongs to the current user
+        if ($event->user_id !== $request->user()->id) {
+            abort(403, 'Unauthorized access to this event.');
+        }
+
+        $outcome = DB::transaction(function () use ($event, $refundRequest, $targetStatus, $rejectionReason): array {
+            $bookingId = $refundRequest->booking_id;
+            $boothId = $bookingId ? Booking::where('id', $bookingId)->value('booth_id') : null;
+
+            // Lock in global order: Booth -> Booking -> RefundRequest
+            $lockedBooth = $boothId ? Booth::where('id', $boothId)->lockForUpdate()->first() : null;
+            $lockedBooking = $bookingId ? Booking::where('id', $bookingId)->lockForUpdate()->first() : null;
+            $lockedRefund = RefundRequest::with('booking.booth.event')
+                ->where('id', $refundRequest->id)
+                ->lockForUpdate()
+                ->firstOrFail();
+
+            // Verify the refund request belongs to the specified event
+            if ($lockedRefund->booking->booth->event->id !== $event->id) {
+                abort(403, 'This refund request does not belong to this event.');
+            }
+
+            if (!$lockedRefund->isPending()) {
+                return ['result' => 'already_processed', 'refund' => $lockedRefund];
+            }
+
+            $updateData = ['status' => $targetStatus];
+            if ($targetStatus === RefundRequest::STATUS_REJECTED) {
+                $updateData['rejection_reason'] = $rejectionReason;
+                $updateData['rejected_at'] = now();
+            }
+
+            $updated = RefundRequest::where('id', $lockedRefund->id)
+                ->where('status', RefundRequest::STATUS_PENDING)
+                ->update($updateData);
+
+            if ($updated !== 1) {
+                return ['result' => 'already_processed', 'refund' => $lockedRefund];
+            }
+
+            if ($targetStatus === RefundRequest::STATUS_APPROVED) {
+                $lockedBooking?->update(['status' => Booking::STATUS_CANCELLED]);
+                if ($lockedBooth && in_array($lockedBooth->status, ['booked', 'pending'], true)) {
+                    $lockedBooth->update(['status' => 'available']);
+                }
+            }
+
+            $lockedRefund->refresh();
+
+            return ['result' => 'updated', 'refund' => $lockedRefund];
+        }, 3);
+
+        if ($outcome['result'] === 'already_processed') {
+            return redirect()->route('refund-requests.show', ['event' => $event->id, 'refundRequest' => $refundRequest->id])
+                ->with('info', 'This refund request has already been processed.');
+        }
+
+        $updatedRefund = $outcome['refund'];
+
+        // Send email notification to tenant after transaction commits
+        try {
+            $updatedRefund->load(['user', 'booking.booth.event']);
+            $mailable = $targetStatus === RefundRequest::STATUS_APPROVED
+                ? new RefundRequestApprovedMail($updatedRefund)
+                : new RefundRequestRejectedMail($updatedRefund);
+            Mail::to($updatedRefund->user->email)->send($mailable);
+        } catch (\Exception $e) {
+            Log::error("Failed to send refund {$targetStatus} email: " . $e->getMessage());
+        }
+
+        $message = $targetStatus === RefundRequest::STATUS_APPROVED
+            ? 'Refund request has been approved successfully! The booking has been cancelled and the booth is now available.'
+            : 'Refund request has been rejected.';
 
         return redirect()->route('refund-requests.show', ['event' => $event->id, 'refundRequest' => $refundRequest->id])
-            ->with('success', 'Refund request has been rejected.');
+            ->with('success', $message);
     }
 }
